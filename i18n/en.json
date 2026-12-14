@@ -1,0 +1,11 @@
+{
+  "tooltip": "OLED Care\nPixel shift: %1\nBar auto-hide: %2\nClick: pixel shift · Right-click: bar auto-hide",
+  "tooltip.loading": "OLED Care is starting",
+  "on": "on",
+  "on.noGaps": "on (windows stay put: gaps are 0)",
+  "off": "off",
+  "notify.shiftOn": "Pixel shift on",
+  "notify.shiftOff": "Pixel shift off",
+  "notify.autoHideOn": "Bar auto-hide on",
+  "notify.autoHideOff": "Bar auto-hide off"
+}
