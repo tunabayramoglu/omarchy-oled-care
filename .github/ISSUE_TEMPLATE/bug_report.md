@@ -4,6 +4,8 @@ about: Something in OLED Care didn't work
 labels: bug
 ---
 
+<!-- Before posting, remove user names, home paths (write ~), host names, network names and anything else personal from the output below. -->
+
 **What happened**
 
 

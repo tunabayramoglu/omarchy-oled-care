@@ -79,12 +79,13 @@ The current offset, in physical pixels, is written as `dx dy` to `$XDG_STATE_HOM
 - While the bar is hidden, a 1-pixel strip along the bar's edge of each monitor catches the pointer (and its clicks) to reveal it. Edges shared with another monitor get no strip.
 - `omarchy restart shell`, and saving any file under a local plugin folder (which reloads plugins), briefly put the gaps and the bar back before the plugin takes over again.
 - If Hyprland refuses the gap change, windows stay put and the button's tooltip says so.
+- If you set the gaps yourself to values one pixel off the original in the same pattern a shift uses (say `11 10 9 10` from `10 10 10 10`), the plugin takes them for one of its own shifts and puts the original gaps back.
 - Needs an Omarchy with Hyprland's Lua config (Hyprland 0.57 or newer).
 - Tested on one 2880×1620 OLED panel at scale 2 with the bar on top. The hover reveal follows the bar to any edge and works per monitor, but other setups are less tested; issues welcome.
 
 ## Problems
 
-`omarchy-shell oled-care diagnose` prints the plugin's state and its last errors, which also go to the shell's log (`journalctl --user -b | grep oled-care`). Please [open an issue](https://github.com/tunabayramoglu/omarchy-oled-care/issues) with that output, or better, a pull request with the fix. AI agents: see [AGENTS.md](AGENTS.md).
+`omarchy-shell oled-care diagnose` prints the plugin's state and its last errors, which also go to the shell's log (`journalctl --user -b | grep oled-care`). Please [open an issue](https://github.com/tunabayramoglu/omarchy-oled-care/issues) with that output, or better, a pull request with the fix. AI agents: see [AGENTS.md](AGENTS.md). `tools/test-cleanup.sh` tests the scripts that change the gaps and the bar, without touching the desktop.
 
 ## Uninstall
 

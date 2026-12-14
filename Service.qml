@@ -53,6 +53,21 @@ Item {
     errors = errors.concat([line]).slice(-10)
   }
 
+  // Shell helpers shared by the scripts below. put writes a state file
+  // atomically (a temporary file renamed over it), so a crash mid-write never
+  // leaves an empty record.
+  readonly property string helpers: '
+    put() { local f=$state/$1; shift; printf "$@" > "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"; }
+    gaps() { hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty" 2>/dev/null; }
+    valid() { [[ $1 =~ ^[0-9]+( [0-9]+){3}$ ]]; }
+    # Whether gaps $1 are base $2 moved by a shift: each side off by at most
+    # one, top+bottom and left+right unchanged.
+    shifted() {
+      local t r b l T R B L; read -r t r b l <<<"$1"; read -r T R B L <<<"$2"
+      (( t + b == T + B && l + r == L + R && (t - T) * (t - T) <= 1 && (l - L) * (l - L) <= 1 ))
+    }
+'
+
   readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")) + "/oled-care"
 
   // ---- Switches -------------------------------------------------------------
@@ -62,9 +77,10 @@ Item {
   property int interval: 200          // seconds between steps (ASUS default)
   property string notifyIcon: "\u{F003B}"   // md-apps; the OledCareIcon glyph once its font is found
 
-  // The flag files mirror shiftOn, autoHideOn and hidByUs. One writer at a
-  // time, always writing the latest values, so quick toggles can't land out
-  // of order.
+  // The switch files mirror shiftOn and autoHideOn. One writer at a time,
+  // always writing the latest values, so quick toggles can't land out of
+  // order. (The bar-hidden marker is recovery state: it is written under the
+  // lock, with the bar change itself, in setBar.)
   property bool flagsDirty: false
   function writeFlags() {
     if (!loaded) return
@@ -72,9 +88,9 @@ Item {
     flagsDirty = false
     flagProc.command = ["bash", "-c",
       'mkdir -p "$1" && cd "$1" || exit; ' +
-      'for f in shift-off:$2 autohide-off:$3 bar-hidden:$4; do ' +
+      'for f in shift-off:$2 autohide-off:$3; do ' +
       '[[ ${f#*:} == 1 ]] && touch "${f%%:*}" || rm -f "${f%%:*}"; done',
-      "oled-care", stateDir, shiftOn ? "0" : "1", autoHideOn ? "0" : "1", hidByUs ? "1" : "0"]
+      "oled-care", stateDir, shiftOn ? "0" : "1", autoHideOn ? "0" : "1"]
     flagProc.running = true
   }
   Process { id: flagProc; onExited: if (root.flagsDirty) root.writeFlags() }
@@ -114,12 +130,16 @@ Item {
     // Prints: shift on (1/0), auto-hide on (1/0), interval, saved base gaps,
     // saved applied gaps, whether the OledCareIcon font is installed (1/0),
     // whether this plugin had hidden the bar (1/0), spiral "step direction".
+    // The records are read under the lock, so a cleanup of a previous
+    // instance still running (a plugin reload) finishes first. The cleanup
+    // result is reported once, then set aside.
     command: ["bash", "-c",
-      'd=$1; find "$d" -maxdepth 1 -name "stopped-*" -mmin +5 -delete 2>/dev/null; [[ -f $d/shift-off ]] && echo 0 || echo 1; [[ -f $d/autohide-off ]] && echo 0 || echo 1; ' +
-      'cat "$d/interval" 2>/dev/null || echo; sed -n 1p "$d/gaps" 2>/dev/null || echo; sed -n 2p "$d/gaps" 2>/dev/null || echo; ' +
-      'fc-list ":charset=10e0d0" family 2>/dev/null | grep -q OledCareIcon && echo 1 || echo 0; ' +
-      '[[ -f $d/bar-hidden ]] && echo 1 || echo 0; cat "$d/spiral" 2>/dev/null || echo; ' +
-      'cat "$d/cleanup-result" 2>/dev/null || echo',
+      'd=$1; mkdir -p "$d"; font=0; fc-list ":charset=10e0d0" family 2>/dev/null | grep -q OledCareIcon && font=1; ' +
+      'exec 9>"$d/lock"; flock -w 60 9; ' +
+      'find "$d" -maxdepth 1 -name "stopped-*" -mmin +5 -delete 2>/dev/null; [[ -f $d/shift-off ]] && echo 0 || echo 1; [[ -f $d/autohide-off ]] && echo 0 || echo 1; ' +
+      '{ cat "$d/interval" || echo; } 2>/dev/null; { sed -n 1p "$d/gaps" || echo; } 2>/dev/null; { sed -n 2p "$d/gaps" || echo; } 2>/dev/null; ' +
+      'echo $font; [[ -f $d/bar-hidden ]] && echo 1 || echo 0; { cat "$d/spiral" || echo; } 2>/dev/null; ' +
+      '{ cat "$d/cleanup-result" || echo; } 2>/dev/null; mv -f "$d/cleanup-result" "$d/cleanup-result.reported" 2>/dev/null; true',
       "oled-care", root.stateDir]
     stdout: StdioCollector {
       waitForEnd: true
@@ -141,7 +161,7 @@ Item {
         var st = parseInt(sp[0]), dir = parseInt(sp[1])
         if (st >= 0 && st < root.spiral.length && (dir === 1 || dir === -1)) { root.step = st; root.direction = dir }
         var cleanup = (l[8] || "").trim()
-        if (cleanup !== "" && cleanup !== "ok") root.noteError("last stop did not finish cleaning up: " + cleanup + " (recovered at start)")
+        if (cleanup !== "" && cleanup !== "ok") root.noteError("the last stop could not finish cleaning up: " + cleanup)
         root.loaded = true
         root.stepNow()
         root.refreshWorkspace()
@@ -183,7 +203,7 @@ Item {
     shiftBusy = true
     shiftOutputDone = false
     shiftExitDone = false
-    shiftProc.command = ["bash", "-c", 'dx=$1 dy=$2 base=$3 applied=$4 state=$5 step=$6 dir=$7 token=$8\n' + lockPreamble + shiftScript, "oled-care",
+    shiftProc.command = ["bash", "-c", 'dx=$1 dy=$2 base=$3 applied=$4 state=$5 step=$6 dir=$7 token=$8\n' + lockPreamble + helpers + shiftScript, "oled-care",
       String(x), String(y), baseGaps, appliedGaps, stateDir, String(step), String(direction), token]
     shiftProc.running = true
   }
@@ -201,18 +221,17 @@ Item {
   // (a config reload, the gaps toggle), sets base+offset when every outer gap
   // is at least 1, reads them back to check Hyprland took them, and records
   // the offset and gaps. Prints base, then applied (empty when windows
-  // couldn't move), the offset that took effect, and ok, noGaps or failed.
+  // couldn't move), the offset that took effect, and the result: ok, noGaps,
+  // failed (Hyprland kept other gaps), unreadable (no readable gaps before
+  // the change: nothing done) or unknown (no readable gaps after it: the
+  // records keep the attempted change).
   // The gaps file is written before the change, so a step cut off halfway
   // still leaves a record the cleanup can restore from.
   readonly property string shiftScript: '
-    cur=$(hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty")
-    [[ $cur =~ ^[0-9]+( [0-9]+){3}$ ]] || { echo "$base"; echo; echo 0 0; echo failed; exit 0; }
+    cur=$(gaps)
+    valid "$cur" || { echo; echo; echo; echo unreadable; exit 0; }
     # Adopt gaps someone else set as the new base, but not gaps that are the
     # base moved by a shift (a step or cleanup that did not finish).
-    shifted() {
-      local t r b l T R B L; read -r t r b l <<<"$1"; read -r T R B L <<<"$2"
-      (( t + b == T + B && l + r == L + R && (t - T) * (t - T) <= 1 && (l - L) * (l - L) <= 1 ))
-    }
     if [[ -z $base ]] || { [[ $cur != "$applied" ]] && ! shifted "$cur" "$base"; }; then base=$cur; fi
     read -r t r b l <<<"$base"
     new="" result=noGaps
@@ -220,19 +239,24 @@ Item {
       new="$((t + dy)) $((r - dx)) $((b - dy)) $((l + dx))" result=ok
       read -r nt nr nb nl <<<"$new"
       if [[ $new != "$cur" ]]; then
-        printf "%s\n%s\n" "$base" "$new" > "$state/gaps"
+        put gaps "%s\n%s\n" "$base" "$new"
         hyprctl eval "hl.config({ general = { gaps_out = { top = $nt, right = $nr, bottom = $nb, left = $nl } } })" >/dev/null 2>&1
-        now=$(hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty")
+        now=""
+        for try in 1 2 3; do now=$(gaps); valid "$now" && break; sleep 0.2; done
+        if ! valid "$now"; then
+          # The change may or may not have landed: keep the records as
+          # written before it, and leave the offset and spiral files alone.
+          echo "$base"; echo "$new"; echo "$dx $dy"; echo unknown; exit 0
+        fi
         [[ $now == "$new" ]] || { new="" result=failed; }
       fi
     fi
-    s=$(hyprctl monitors -j 2>/dev/null | jq -r "[.[]|select(.focused)][0].scale // 1 | round")
+    s=$(hyprctl monitors -j 2>/dev/null | jq -r "[.[]|select(.focused)][0].scale // 1 | round" 2>/dev/null)
     [[ $s =~ ^[0-9]+$ ]] || s=1
     [[ -n $new ]] || { dx=0; dy=0; }
-    mkdir -p "$state"
-    printf "%s %s\n" $((dx * s)) $((dy * s)) > "$state/shift"
-    printf "%s\n%s\n" "$base" "$new" > "$state/gaps"
-    printf "%s %s\n" "$step" "$dir" > "$state/spiral"
+    put shift "%s %s\n" $((dx * s)) $((dy * s))
+    put gaps "%s\n%s\n" "$base" "$new"
+    put spiral "%s %s\n" "$step" "$dir"
     echo "$base"; echo "$new"; echo "$dx $dy"; echo "$result"'
 
   Process {
@@ -244,11 +268,22 @@ Item {
         // and changed nothing, so keep what we know.
         if (text.trim() === "") { root.shiftOutputDone = true; root.shiftPartDone(); return }
         var l = text.split("\n")
+        if (l[3] === "unreadable") {
+          // Nothing was changed: keep what we know.
+          root.noteError("could not read gaps_out from Hyprland; step skipped")
+          root.shiftOutputDone = true; root.shiftPartDone(); return
+        }
         root.baseGaps = l[0] || ""
         root.appliedGaps = l[1] || ""
+        if (l[3] === "unknown") {
+          // The change may have landed: the records match the attempt, and
+          // the offset stays as it was until a readback confirms it.
+          root.noteError("could not read gaps_out back after a change; records kept")
+          root.shiftOutputDone = true; root.shiftPartDone(); return
+        }
         root.windowShiftAvailable = root.appliedGaps !== ""
         root.shiftProblem = l[3] === "noGaps" || l[3] === "failed" ? l[3] : ""
-        if (l[3] === "failed") root.noteError("Hyprland did not take the gap change (gaps_out " + (l[0] || "?") + ")")
+        if (l[3] === "failed") root.noteError("Hyprland did not take the gap change (gaps_out stayed different from " + (l[0] || "?") + " + offset)")
         var o = (l[2] || "0 0").split(" ")
         root.dx = parseInt(o[0]) || 0
         root.dy = parseInt(o[1]) || 0
@@ -277,7 +312,6 @@ Item {
   // Whether the bar is hidden because this plugin hid it. Kept in a file too,
   // as Omarchy keeps the bar hidden across a shell restart.
   property bool hidByUs: false
-  onHidByUsChanged: writeFlags()
 
   readonly property bool wantHidden: loaded && autoHideOn && workspaceBusy && !revealed
 
@@ -299,8 +333,17 @@ Item {
     hidByUs = hide
     expectHidden = hide
     expectTimeout.restart()
-    Quickshell.execDetached(["bash", "-c", 'state=$1 token=$2\n' + lockPreamble + 'omarchy-toggle-bar "$3" 9>&-',
+    // The bar-hidden marker is set before hiding and cleared after showing,
+    // in the same locked step, so it always covers a bar this plugin hid.
+    Quickshell.execDetached(["bash", "-c", 'state=$1 token=$2\n' + lockPreamble +
+      'if [[ $3 == on ]]; then : > "$state/bar-hidden"; omarchy-toggle-bar on 9>&-; ' +
+      'else omarchy-toggle-bar off 9>&-; rm -f "$state/bar-hidden"; fi',
       "oled-care", stateDir, token, hide ? "on" : "off"])
+  }
+  // The user took the bar over: it is no longer ours to restore.
+  function dropBarMarker() {
+    Quickshell.execDetached(["bash", "-c", 'state=$1 token=$2\n' + lockPreamble + 'rm -f "$state/bar-hidden"',
+      "oled-care", stateDir, token])
   }
 
   onWantHiddenChanged: updateBar()
@@ -319,14 +362,31 @@ Item {
       // at the next workspace or window change.
       expectHidden = null
       expectTimeout.stop()
-      hidByUs = false
+      if (hidByUs) { hidByUs = false; dropBarMarker() }
     }
   }
 
   // The bar settles its own hidden state as the shell starts: changes before
   // then are not the user's.
   property bool settled: false
-  Timer { running: root.loaded; interval: 2000; onTriggered: root.settled = true }
+  Timer {
+    running: root.loaded
+    interval: 2000
+    onTriggered: {
+      root.settled = true
+      // On a plugin reload the previous instance's cleanup can run after this
+      // one started, showing the bar and clearing the marker under it. Bring
+      // the marker in line with the bar now, and the bar with the rule.
+      if (root.hidByUs && !root.barHidden && root.expectHidden === null) root.hidByUs = false
+      if (root.expectHidden === null) root.syncBarMarker()   // a toggle in flight sets it itself
+      root.updateBar()
+    }
+  }
+  function syncBarMarker() {
+    Quickshell.execDetached(["bash", "-c", 'state=$1 token=$2\n' + lockPreamble +
+      'if [[ $3 == 1 ]]; then : > "$state/bar-hidden"; else rm -f "$state/bar-hidden"; fi',
+      "oled-care", stateDir, token, hidByUs && barHidden ? "1" : "0"])
+  }
 
   function updateBar() {
     if (!loaded || !bar || expectHidden !== null) return
@@ -477,29 +537,21 @@ Item {
     // The bar is ours to show if this plugin hid it, or a toggle of ours
     // hadn't landed yet.
     var ours = hidByUs || expectHidden !== null
-    Quickshell.execDetached(["bash", "-c", cleanupScript, "oled-care", stateDir, token, baseGaps, ours ? "1" : "0"])
+    Quickshell.execDetached(["bash", "-c", 'state=$1 token=$2 qbase=$3 ours=$4\n' + helpers + cleanupScript, "oled-care", stateDir, token, baseGaps, ours ? "1" : "0"])
   }
   // Restoration state (the gaps file, the bar-hidden marker) is cleared only
   // once the restore is confirmed; if the lock can't be had or a restore
   // doesn't take, it stays for the next start to recover from.
   readonly property string cleanupScript: '
-    state=$1 token=$2 qbase=$3 ours=$4
     mkdir -p "$state" || exit 0
     : > "$state/stopped-$token"
     exec 9>"$state/lock"
     # Changes hold the lock for well under a second; wait up to a minute,
     # and never restore without it.
-    flock -w 60 9 || { echo lock-timeout > "$state/cleanup-result"; exit 0; }
+    flock -w 60 9 || { put cleanup-result "lock-timeout\\n"; exit 0; }
     result=ok
-    gaps() { hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty" 2>/dev/null; }
-    valid() { [[ $1 =~ ^[0-9]+( [0-9]+){3}$ ]]; }
-    # Whether gaps $1 are base $2 moved by a shift: each side off by at most
-    # one, top+bottom and left+right unchanged.
-    shifted() {
-      local t r b l T R B L; read -r t r b l <<<"$1"; read -r T R B L <<<"$2"
-      (( t + b == T + B && l + r == L + R && (t - T) * (t - T) <= 1 && (l - L) * (l - L) <= 1 ))
-    }
-    { read -r base; read -r applied; } < "$state/gaps" 2>/dev/null
+    base="" applied=""
+    [[ -f $state/gaps ]] && { read -r base; read -r applied; } < "$state/gaps"
     valid "$base" || base=$qbase
     if valid "$base"; then
       read -r t r b l <<<"$base"
@@ -518,13 +570,15 @@ Item {
         sleep 0.2
       done
       if [[ $done == 1 ]]; then
-        printf "%s\n%s\n" "$base" "$base" > "$state/gaps"
-        echo "0 0" > "$state/shift"
+        put gaps "%s\n%s\n" "$base" "$base"
+        put shift "0 0\n"
       else
         result=gaps-not-restored
       fi
     else
-      echo "0 0" > "$state/shift"
+      # No record of the original gaps: nothing can be restored or verified,
+      # so nothing is reset either.
+      result=no-gaps-record
     fi
     if [[ $ours == 1 || -e $state/bar-hidden ]]; then
       : > "$state/bar-hidden"
@@ -535,7 +589,7 @@ Item {
       done
       [[ -e $state/bar-hidden ]] && result="$result bar-not-shown"
     fi
-    echo "${result# }" > "$state/cleanup-result"'
+    put cleanup-result "%s\n" "${result# }"'
 
   // ---- IPC: omarchy-shell oled-care <method> -------------------------------
   // Answers as oled-care, and as tunabayramoglu.oled-care in case another

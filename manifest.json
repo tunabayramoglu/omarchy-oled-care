@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "tunabayramoglu.oled-care",
   "name": "OLED Care",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "author": "tunabayramoglu",
   "description": "Pixel shift and bar auto-hide to protect OLED screens from burn-in",
   "kinds": ["service", "bar-widget"],
