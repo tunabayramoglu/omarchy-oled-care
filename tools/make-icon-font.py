@@ -8,8 +8,10 @@ Each square is a COLRv1 layer painted in the text's own colour (palette index
 fonts aren't drawn, the plain grid outline shows instead.
 
 usage: python3 tools/make-icon-font.py [OUT.ttf]   (needs fontTools)"""
+import os
 import sys
 from fontTools.fontBuilder import FontBuilder
+from fontTools.misc.timeTools import epoch_diff
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib.tables import otTables as ot
 
@@ -72,5 +74,10 @@ layers = [{
 fb.setupCOLR({"grid": {"Format": ot.PaintFormat.PaintColrLayers, "Layers": layers}}, version=1)
 fb.setupCPAL([[(1.0, 1.0, 1.0, 1.0)]])   # required alongside COLR; unused
 out = sys.argv[1] if len(sys.argv) > 1 else "fonts/OledCareIcon.ttf"
+# Fixed timestamps, so the same script always builds the same bytes
+# (SOURCE_DATE_EPOCH overrides; the default is 2026-12-14).
+stamp = int(os.environ.get("SOURCE_DATE_EPOCH", "1797206400")) - epoch_diff
+fb.font["head"].created = fb.font["head"].modified = stamp
+fb.font.recalcTimestamp = False
 fb.save(out)
 print(f"wrote {out} (U+{CODEPOINT:X})")

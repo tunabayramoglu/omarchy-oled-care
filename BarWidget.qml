@@ -20,6 +20,19 @@ BarWidget {
   readonly property var fade: [1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2]
   function cellOpacity(cell) { return fade[spiral.indexOf(cell)] }
 
+  // The service can't see the bar's popups itself: hand it this bar, so a
+  // revealed bar stays while one of its popups or panels is open.
+  property var registeredWith: null
+  function register() {
+    if (registeredWith === service) return
+    if (registeredWith) registeredWith.removeWidgetBar(bar)
+    registeredWith = service && service.addWidgetBar ? service : null
+    if (registeredWith) registeredWith.addWidgetBar(bar)
+  }
+  onServiceChanged: register()
+  Component.onCompleted: register()
+  Component.onDestruction: if (registeredWith) registeredWith.removeWidgetBar(bar)
+
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   WidgetButton {
@@ -36,7 +49,7 @@ BarWidget {
     onPressed: function(mouseButton) {
       if (!root.service) return
       if (mouseButton === Qt.RightButton) root.service.setAutoHide(!root.autoHideOn)
-      else root.service.setShift(!root.shiftOn)
+      else if (mouseButton === Qt.LeftButton) root.service.setShift(!root.shiftOn)
     }
   }
 

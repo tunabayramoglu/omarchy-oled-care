@@ -20,8 +20,10 @@ import qs.Commons
 // shows it until the pointer moves away.
 //
 // The two switches are files in $XDG_STATE_HOME/oled-care (shift-off,
-// autohide-off), so menu rows can test them. Everything is undone when the
-// plugin stops: gaps go back, the bar comes back.
+// autohide-off), so menu rows can test them. The same folder keeps the
+// interval, the gaps, the spiral position and whether the plugin hid the bar,
+// so a crash or restart picks up where it left off. Everything is undone when
+// the plugin stops: gaps go back, the bar comes back.
 Item {
   id: root
 
@@ -76,11 +78,13 @@ Item {
     id: loadState
     running: true
     // Prints: shift on (1/0), auto-hide on (1/0), interval, saved base gaps,
-    // saved applied gaps, whether the OledCareIcon font is installed (1/0).
+    // saved applied gaps, whether the OledCareIcon font is installed (1/0),
+    // whether this plugin had hidden the bar (1/0), spiral "step direction".
     command: ["bash", "-c",
       'd=$1; [[ -f $d/shift-off ]] && echo 0 || echo 1; [[ -f $d/autohide-off ]] && echo 0 || echo 1; ' +
       'cat "$d/interval" 2>/dev/null || echo; sed -n 1p "$d/gaps" 2>/dev/null || echo; sed -n 2p "$d/gaps" 2>/dev/null || echo; ' +
-      'fc-list ":charset=10e0d0" family 2>/dev/null | grep -q OledCareIcon && echo 1 || echo 0',
+      'fc-list ":charset=10e0d0" family 2>/dev/null | grep -q OledCareIcon && echo 1 || echo 0; ' +
+      '[[ -f $d/bar-hidden ]] && echo 1 || echo 0; cat "$d/spiral" 2>/dev/null || echo',
       "oled-care", root.stateDir]
     stdout: StdioCollector {
       waitForEnd: true
@@ -94,6 +98,13 @@ Item {
         if (/^\d+ \d+ \d+ \d+$/.test(l[3] || "")) root.baseGaps = l[3]
         if (/^\d+ \d+ \d+ \d+$/.test(l[4] || "")) root.appliedGaps = l[4]
         if (l[5] === "1") root.notifyIcon = "\u{10E0D0}"
+        // A bar this plugin hid before it stopped uncleanly (a crash, a killed
+        // shell): Omarchy keeps it hidden across restarts, so it is still ours
+        // to show again.
+        root.hidByUs = l[6] === "1"
+        var sp = (l[7] || "").split(" ")
+        var st = parseInt(sp[0]), dir = parseInt(sp[1])
+        if (st >= 0 && st < root.spiral.length && (dir === 1 || dir === -1)) { root.step = st; root.direction = dir }
         root.loaded = true
         root.stepNow()
         root.refreshWorkspace()
@@ -123,23 +134,39 @@ Item {
     stepNow()
   }
 
+  // One step runs at a time. A step asked for while one runs waits until that
+  // one has both exited and handed back its gaps, so it starts from them.
   property var pendingShift: null
+  property bool shiftBusy: false
+  property bool shiftOutputDone: false
+  property bool shiftExitDone: false
   function applyShift(x, y) {
-    if (shiftProc.running) { pendingShift = [x, y]; return }
-    dx = x; dy = y
+    if (shiftBusy) { pendingShift = [x, y]; return }
+    shiftBusy = true
+    shiftOutputDone = false
+    shiftExitDone = false
     shiftProc.command = ["bash", "-c", shiftScript, "oled-care",
-      String(x), String(y), baseGaps, appliedGaps, stateDir]
+      String(x), String(y), baseGaps, appliedGaps, stateDir, String(step), String(direction)]
     shiftProc.running = true
+  }
+  function shiftPartDone() {
+    if (!shiftOutputDone || !shiftExitDone) return
+    shiftBusy = false
+    if (pendingShift) {
+      var p = pendingShift
+      pendingShift = null
+      applyShift(p[0], p[1])
+    }
   }
 
   // Reads the gaps, adopts them as the new base if someone else changed them
   // (a config reload, the gaps toggle), sets base+offset when every outer gap
   // is at least 1, and records the offset and gaps. Prints base, then applied
-  // (empty when windows couldn't move).
+  // (empty when windows couldn't move), then the offset that took effect.
   readonly property string shiftScript: '
-    dx=$1 dy=$2 base=$3 applied=$4 state=$5
+    dx=$1 dy=$2 base=$3 applied=$4 state=$5 step=$6 dir=$7
     cur=$(hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty")
-    [[ $cur =~ ^[0-9]+( [0-9]+){3}$ ]] || { echo "$base"; echo; exit 0; }
+    [[ $cur =~ ^[0-9]+( [0-9]+){3}$ ]] || { echo "$base"; echo; echo 0 0; exit 0; }
     if [[ -z $base || $cur != "$applied" ]]; then base=$cur; fi
     read -r t r b l <<<"$base"
     new=""
@@ -154,7 +181,8 @@ Item {
     mkdir -p "$state"
     printf "%s %s\n" $((dx * s)) $((dy * s)) > "$state/shift"
     printf "%s\n%s\n" "$base" "$new" > "$state/gaps"
-    echo "$base"; echo "$new"'
+    printf "%s %s\n" "$step" "$dir" > "$state/spiral"
+    echo "$base"; echo "$new"; echo "$dx $dy"'
 
   Process {
     id: shiftProc
@@ -165,15 +193,14 @@ Item {
         root.baseGaps = l[0] || ""
         root.appliedGaps = l[1] || ""
         root.windowShiftAvailable = root.appliedGaps !== ""
+        var o = (l[2] || "0 0").split(" ")
+        root.dx = parseInt(o[0]) || 0
+        root.dy = parseInt(o[1]) || 0
+        root.shiftOutputDone = true
+        root.shiftPartDone()
       }
     }
-    onExited: {
-      if (root.pendingShift) {
-        var p = root.pendingShift
-        root.pendingShift = null
-        root.applyShift(p[0], p[1])
-      }
-    }
+    onExited: { root.shiftExitDone = true; root.shiftPartDone() }
   }
 
   Timer {
@@ -191,17 +218,52 @@ Item {
 
   property bool workspaceBusy: false   // the focused workspace has windows
   property bool revealed: false        // shown by touching the edge
+  // Whether the bar is hidden because this plugin hid it. Kept in a file too,
+  // as Omarchy keeps the bar hidden across a shell restart.
   property bool hidByUs: false
+  onHidByUsChanged: if (loaded) setFlag("bar-hidden", hidByUs)
 
   readonly property bool wantHidden: loaded && autoHideOn && workspaceBusy && !revealed
 
+  // The bar state this plugin's last toggle is waiting for (null: none). The
+  // toggle goes through a few processes and a file watch, so barHidden trails
+  // it; until it lands, updateBar waits rather than toggle again.
+  property var expectHidden: null
+  Timer { id: expectTimeout; interval: 3000; onTriggered: { root.expectHidden = null; root.updateBar() } }
+
+  function setBar(hide) {
+    hidByUs = hide
+    expectHidden = hide
+    expectTimeout.restart()
+    Quickshell.execDetached(["omarchy-toggle-bar", hide ? "on" : "off"])
+  }
+
   onWantHiddenChanged: updateBar()
-  onBarHiddenChanged: if (!barHidden && !wantHidden) hidByUs = false
+  onBarHiddenChanged: {
+    if (expectHidden !== null && barHidden === expectHidden) {
+      // Our own toggle landed: catch up with anything that changed meanwhile.
+      expectHidden = null
+      expectTimeout.stop()
+      updateBar()
+    } else if (settled) {
+      // Someone else toggled the bar (the user, a peek key). Leave their choice
+      // alone: a bar they hid stays hidden, and a bar they showed hides again
+      // at the next workspace or window change.
+      expectHidden = null
+      expectTimeout.stop()
+      hidByUs = false
+    }
+  }
+
+  // The bar settles its own hidden state as the shell starts: changes before
+  // then are not the user's.
+  property bool settled: false
+  Timer { running: root.loaded; interval: 2000; onTriggered: root.settled = true }
 
   function updateBar() {
-    if (!loaded || !bar) return
-    if (wantHidden && !barHidden) { hidByUs = true; Quickshell.execDetached(["omarchy", "toggle", "bar", "on"]) }
-    else if (!wantHidden && barHidden && hidByUs) { hidByUs = false; Quickshell.execDetached(["omarchy", "toggle", "bar", "off"]) }
+    if (!loaded || !bar || expectHidden !== null) return
+    if (wantHidden && !barHidden) setBar(true)
+    else if (!wantHidden && barHidden && hidByUs) setBar(false)
   }
   function refreshWorkspace() { if (!wsProbe.running) wsProbe.running = true; else wsDebounce.restart() }
 
@@ -210,6 +272,8 @@ Item {
   Connections {
     target: Hyprland
     function onRawEvent(event) {
+      // A config reload puts the configured gaps back: shift from them again.
+      if (event.name === "configreloaded") { reloadDebounce.restart(); return }
       if (root.workspaceEvents.indexOf(event.name) !== -1) {
         // A workspace change ends a hover reveal, as the bar was revealed for the old one.
         if (event.name.indexOf("workspace") === 0 || event.name.indexOf("focusedmon") === 0) root.revealed = false
@@ -218,6 +282,7 @@ Item {
     }
   }
   Timer { id: wsDebounce; interval: 60; onTriggered: root.refreshWorkspace() }
+  Timer { id: reloadDebounce; interval: 300; onTriggered: root.stepNow() }
   Process {
     id: wsProbe
     command: ["hyprctl", "activeworkspace", "-j"]
@@ -233,14 +298,32 @@ Item {
   // ---- Hover reveal ---------------------------------------------------------
   property int awayPolls: 0
 
+  // A plugin's service can't see the bar's popups, but a bar widget's bar
+  // object tells whether any popup or panel is open from that bar. The bar
+  // button hands its bar objects in here (one per monitor's bar).
+  property var widgetBars: []
+  function addWidgetBar(b) { if (b && widgetBars.indexOf(b) === -1) widgetBars = widgetBars.concat([b]) }
+  function removeWidgetBar(b) { widgetBars = widgetBars.filter(function(x) { return x !== b }) }
   function popupOpen() {
-    if (shell && shell.openPanelIds) for (var k in shell.openPanelIds) if (shell.openPanelIds[k]) return true
-    var slots = bar && bar.moduleSlots ? bar.moduleSlots : []
-    for (var i = 0; i < slots.length; i++) {
-      var item = slots[i] && slots[i].activeItem
-      if (item && item.opened === true) return true
-    }
+    for (var i = 0; i < widgetBars.length; i++) if (widgetBars[i] && widgetBars[i].activePopout) return true
     return false
+  }
+
+  // Whether the bar's edge of this screen is an outer edge of the desktop, so
+  // the pointer crossing to a neighbouring monitor doesn't touch the strip.
+  function outerEdge(s) {
+    var screens = Quickshell.screens
+    for (var i = 0; i < screens.length; i++) {
+      var t = screens[i]
+      if (t === s) continue
+      var xOverlap = t.x < s.x + s.width && s.x < t.x + t.width
+      var yOverlap = t.y < s.y + s.height && s.y < t.y + t.height
+      if (barEdge === "top" && xOverlap && t.y + t.height === s.y) return false
+      if (barEdge === "bottom" && xOverlap && t.y === s.y + s.height) return false
+      if (barEdge === "left" && yOverlap && t.x + t.width === s.x) return false
+      if (barEdge === "right" && yOverlap && t.x === s.x + s.width) return false
+    }
+    return true
   }
 
   // Distance in logical pixels from the pointer to the bar's edge of the
@@ -286,7 +369,7 @@ Item {
     PanelWindow {
       required property var modelData
       screen: modelData
-      visible: root.barHidden && root.hidByUs
+      visible: root.barHidden && root.hidByUs && root.outerEdge(modelData)
       anchors {
         top: root.barEdge !== "bottom"
         bottom: root.barEdge !== "top"
@@ -312,11 +395,19 @@ Item {
   // ---- Stop: undo everything ----------------------------------------------
   Component.onDestruction: {
     if (baseGaps !== "" && appliedGaps !== "")
-      Quickshell.execDetached(["bash", "-c", restoreScript, "oled-care", baseGaps, appliedGaps, stateDir])
-    if (hidByUs) Quickshell.execDetached(["omarchy", "toggle", "bar", "off"])
+      Quickshell.execDetached(["bash", "-c", restoreScript, "oled-care", baseGaps, appliedGaps, stateDir, shiftBusy ? "1" : "0"])
+    if (hidByUs) Quickshell.execDetached(["bash", "-c", 'rm -f "$1/bar-hidden"; omarchy-toggle-bar off', "oled-care", stateDir])
   }
+  // When a step was still running, waits for it and takes the gaps it set
+  // from the gaps file, so its late change doesn't outlive the restore.
   readonly property string restoreScript: '
-    base=$1 applied=$2 state=$3
+    base=$1 applied=$2 state=$3 busy=$4
+    if [[ $busy == 1 ]]; then
+      sleep 1
+      { read -r fbase; read -r fapplied; } < "$state/gaps" 2>/dev/null
+      [[ $fbase =~ ^[0-9]+( [0-9]+){3}$ ]] && base=$fbase
+      [[ $fapplied =~ ^[0-9]+( [0-9]+){3}$ ]] && applied=$fapplied
+    fi
     cur=$(hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty")
     if [[ $cur == "$applied" ]]; then
       read -r t r b l <<<"$base"
@@ -326,17 +417,34 @@ Item {
     printf "%s\n%s\n" "$base" "$base" > "$state/gaps"'
 
   // ---- IPC: omarchy-shell oled-care <method> -------------------------------
-  ShellIpc {
-    target: "oled-care"
+  // Answers as oled-care, and as tunabayramoglu.oled-care in case another
+  // plugin ever takes the short name.
+  function parseSwitch(v) {
+    var t = String(v).toLowerCase()
+    if (["on", "true", "1", "yes"].indexOf(t) !== -1) return true
+    if (["off", "false", "0", "no"].indexOf(t) !== -1) return false
+    return null
+  }
+  Instantiator {
+    model: ["oled-care", "tunabayramoglu.oled-care"]
+    delegate: ShellIpc {
+      target: modelData
 
-    function status(): string {
-      return JSON.stringify({ shift: root.shiftOn, autoHide: root.autoHideOn, interval: root.interval,
-        offset: [root.dx, root.dy], windowShift: root.windowShiftAvailable, barHidden: root.barHidden })
+      function status(): string {
+        return JSON.stringify({ shift: root.shiftOn, autoHide: root.autoHideOn, interval: root.interval,
+          offset: [root.dx, root.dy], windowShift: root.windowShiftAvailable, barHidden: root.barHidden })
+      }
+      function toggleShift(): string { root.setShift(!root.shiftOn); return root.shiftOn ? "on" : "off" }
+      function toggleAutoHide(): string { root.setAutoHide(!root.autoHideOn); return root.autoHideOn ? "on" : "off" }
+      function shift(on: string): string {
+        var v = root.parseSwitch(on); if (v === null) return "invalid: on|off"
+        root.setShift(v); return root.shiftOn ? "on" : "off"
+      }
+      function autoHide(on: string): string {
+        var v = root.parseSwitch(on); if (v === null) return "invalid: on|off"
+        root.setAutoHide(v); return root.autoHideOn ? "on" : "off"
+      }
+      function interval(seconds: int): string { return root.setInterval(seconds) ? String(root.interval) : "invalid: 1-86400" }
     }
-    function toggleShift(): string { root.setShift(!root.shiftOn); return root.shiftOn ? "on" : "off" }
-    function toggleAutoHide(): string { root.setAutoHide(!root.autoHideOn); return root.autoHideOn ? "on" : "off" }
-    function shift(on: string): string { root.setShift(on === "on"); return root.shiftOn ? "on" : "off" }
-    function autoHide(on: string): string { root.setAutoHide(on === "on"); return root.autoHideOn ? "on" : "off" }
-    function interval(seconds: int): string { return root.setInterval(seconds) ? String(root.interval) : "invalid: 1-86400" }
   }
 }

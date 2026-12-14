@@ -7,8 +7,8 @@ Burn-in protection for OLED laptops running [Omarchy](https://omarchy.org): a pi
 ## What it does
 
 - **Pixel shift.** Every 200 seconds every tiled window moves by one pixel, stepping around a 3×3 spiral and back: the pattern ASUS's OLED shifter (MyASUS) uses on Windows. Windows move by shifting Hyprland's outer gaps, so nothing is resized, nothing is painted black, and clicks land where you see them.
-- **Bar auto-hide.** The bar hides while the current workspace has windows and comes back on an empty one, so its icons don't sit on the same pixels all day.
-- **Hover reveal.** Touch the screen edge the bar lives on and the bar comes back; it hides again half a second after the pointer leaves it.
+- **Bar auto-hide.** The bar hides while the current workspace has windows and comes back on an empty one, so its icons don't sit on the same pixels all day. Tiled windows grow into the bar's space while it is hidden, as with `omarchy toggle bar`.
+- **Hover reveal.** Touch the screen edge the bar lives on and the bar comes back; it hides again half a second after the pointer leaves it, but not while one of the bar's popups or panels is open.
 - **Bar button.** A 3×3 grid that fades along the shift's spiral. Click: pixel shift on/off. Right-click: auto-hide on/off. The grid dims while pixel shift is off.
 
 Turning a feature off, or removing the plugin, puts everything back: the gaps return to what they were and the bar is shown.
@@ -20,7 +20,9 @@ omarchy plugin add https://github.com/tunabayramoglu/omarchy-oled-care.git --ena
 omarchy restart shell
 ```
 
-The restart loads the plugin's background service. The button goes on the bar's right section; move it with `omarchy bar put tunabayramoglu.oled-care --section <section>`.
+The restart loads the plugin's background service. `plugin add` asks which bar section the button goes in (with `--yes`, the right section); move it later with `omarchy bar put tunabayramoglu.oled-care --section <section>`. Keep the button on the bar: the hover reveal learns from it whether a popup is open.
+
+It uses `hyprctl`, `jq` and `fc-list` (fontconfig), all present on a standard Omarchy install.
 
 Pixel shift needs Hyprland's outer gaps to be at least 1 (Omarchy's default is 10). With gaps turned off windows stay put, and the button's tooltip says so.
 
@@ -35,7 +37,9 @@ omarchy-shell oled-care interval 200      # seconds between steps, kept across r
 omarchy-shell oled-care status            # JSON
 ```
 
-A key to peek at the hidden bar, in `~/.config/hypr/bindings.lua`:
+`shift` and `autoHide` also take `true`/`false` and `1`/`0`. The same commands answer as `omarchy-shell tunabayramoglu.oled-care …`.
+
+A key to peek at the hidden bar, in `~/.config/hypr/bindings.lua`. The bar stays until the next workspace or window change:
 
 ```lua
 o.bind("SUPER + ALT + B", "Peek bar", "omarchy toggle bar")
@@ -63,12 +67,16 @@ The glyph is drawn in the menu's own text colour, so it follows your theme. `too
 
 ## For wallpaper plugins
 
-The current offset, in physical pixels, is written as `dx dy` to `$XDG_STATE_HOME/oled-care/shift` at each step (`0 0` when off). A wallpaper plugin can watch that file and move the wallpaper with the windows. Omarchy's stock wallpaper doesn't move.
+The current offset, in physical pixels, is written as `dx dy` to `$XDG_STATE_HOME/oled-care/shift` at each step (`0 0` when off or when gaps are 0). It uses the focused monitor's scale, rounded to a whole number (1.25 gives 1, 1.5 gives 2). A wallpaper plugin can watch that file and move the wallpaper with the windows. Omarchy's stock wallpaper doesn't move.
 
 ## Limits
 
-- Floating and fullscreen windows don't move; only tiled windows sit inside the gaps.
-- The bar is hidden with `omarchy toggle bar`. If you hide the bar yourself the plugin leaves it hidden; it only shows a bar it hid.
+- Floating and fullscreen windows don't move; only tiled windows sit inside the gaps. Workspace-specific gap rules aren't shifted.
+- A Hyprland config reload puts the configured gaps back; the shift picks them up again within a moment.
+- The bar is hidden with `omarchy toggle bar`. If you hide the bar yourself the plugin leaves it hidden; it only shows a bar it hid, including after a crash or reboot.
+- With several monitors, auto-hide follows the focused monitor's workspace and hides or shows the bar on all of them, as `omarchy toggle bar` does.
+- While the bar is hidden, a 1-pixel strip along the bar's edge of each monitor catches the pointer (and its clicks) to reveal it. Edges shared with another monitor get no strip.
+- `omarchy restart shell` briefly puts the gaps and the bar back before the plugin takes over again.
 - Needs an Omarchy with Hyprland's Lua config (Hyprland 0.57 or newer).
 - Tested on one 2880×1620 OLED panel at scale 2 with the bar on top. The hover reveal follows the bar to any edge and works per monitor, but other setups are less tested; issues welcome.
 
@@ -78,7 +86,7 @@ The current offset, in physical pixels, is written as `dx dy` to `$XDG_STATE_HOM
 omarchy plugin remove tunabayramoglu.oled-care
 ```
 
-The gaps and the bar go back to normal as the plugin unloads. Its two switch files live in `$XDG_STATE_HOME/oled-care/`.
+The gaps and the bar go back to normal as the plugin unloads. Its state (the two switch files, the interval, the gaps, the spiral position and the shift offset) stays in `$XDG_STATE_HOME/oled-care/`; delete that folder to start fresh.
 
 ## Credit
 
