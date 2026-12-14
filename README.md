@@ -35,6 +35,7 @@ omarchy-shell oled-care shift on|off
 omarchy-shell oled-care autoHide on|off
 omarchy-shell oled-care interval 200      # seconds between steps, kept across restarts
 omarchy-shell oled-care status            # JSON
+omarchy-shell oled-care diagnose          # state and recent errors, for bug reports
 ```
 
 `shift` and `autoHide` also take `true`/`false`, `yes`/`no` and `1`/`0`. The same commands answer as `omarchy-shell tunabayramoglu.oled-care …`.
@@ -80,6 +81,10 @@ The current offset, in physical pixels, is written as `dx dy` to `$XDG_STATE_HOM
 - If Hyprland refuses the gap change, windows stay put and the button's tooltip says so.
 - Needs an Omarchy with Hyprland's Lua config (Hyprland 0.57 or newer).
 - Tested on one 2880×1620 OLED panel at scale 2 with the bar on top. The hover reveal follows the bar to any edge and works per monitor, but other setups are less tested; issues welcome.
+
+## Problems
+
+`omarchy-shell oled-care diagnose` prints the plugin's state and its last errors, which also go to the shell's log (`journalctl --user -b | grep oled-care`). Please [open an issue](https://github.com/tunabayramoglu/omarchy-oled-care/issues) with that output, or better, a pull request with the fix. AI agents: see [AGENTS.md](AGENTS.md).
 
 ## Uninstall
 

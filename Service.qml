@@ -43,6 +43,16 @@ Item {
     flock -w 15 9 || exit 0
     [[ -e $state/stopped-$token ]] && exit 0
 '
+  // ---- Errors ----------------------------------------------------------------
+  // The last few problems, for `omarchy-shell oled-care diagnose`, and in the
+  // shell's log (journalctl --user -b | grep oled-care).
+  property var errors: []
+  function noteError(what) {
+    var line = new Date().toISOString() + " " + what
+    console.warn("oled-care: " + what)
+    errors = errors.concat([line]).slice(-10)
+  }
+
   readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")) + "/oled-care"
 
   // ---- Switches -------------------------------------------------------------
@@ -108,7 +118,8 @@ Item {
       'd=$1; find "$d" -maxdepth 1 -name "stopped-*" -mmin +5 -delete 2>/dev/null; [[ -f $d/shift-off ]] && echo 0 || echo 1; [[ -f $d/autohide-off ]] && echo 0 || echo 1; ' +
       'cat "$d/interval" 2>/dev/null || echo; sed -n 1p "$d/gaps" 2>/dev/null || echo; sed -n 2p "$d/gaps" 2>/dev/null || echo; ' +
       'fc-list ":charset=10e0d0" family 2>/dev/null | grep -q OledCareIcon && echo 1 || echo 0; ' +
-      '[[ -f $d/bar-hidden ]] && echo 1 || echo 0; cat "$d/spiral" 2>/dev/null || echo',
+      '[[ -f $d/bar-hidden ]] && echo 1 || echo 0; cat "$d/spiral" 2>/dev/null || echo; ' +
+      'cat "$d/cleanup-result" 2>/dev/null || echo',
       "oled-care", root.stateDir]
     stdout: StdioCollector {
       waitForEnd: true
@@ -129,6 +140,8 @@ Item {
         var sp = (l[7] || "").split(" ")
         var st = parseInt(sp[0]), dir = parseInt(sp[1])
         if (st >= 0 && st < root.spiral.length && (dir === 1 || dir === -1)) { root.step = st; root.direction = dir }
+        var cleanup = (l[8] || "").trim()
+        if (cleanup !== "" && cleanup !== "ok") root.noteError("last stop did not finish cleaning up: " + cleanup + " (recovered at start)")
         root.loaded = true
         root.stepNow()
         root.refreshWorkspace()
@@ -235,6 +248,7 @@ Item {
         root.appliedGaps = l[1] || ""
         root.windowShiftAvailable = root.appliedGaps !== ""
         root.shiftProblem = l[3] === "noGaps" || l[3] === "failed" ? l[3] : ""
+        if (l[3] === "failed") root.noteError("Hyprland did not take the gap change (gaps_out " + (l[0] || "?") + ")")
         var o = (l[2] || "0 0").split(" ")
         root.dx = parseInt(o[0]) || 0
         root.dy = parseInt(o[1]) || 0
@@ -271,7 +285,15 @@ Item {
   // toggle goes through a few processes and a file watch, so barHidden trails
   // it; until it lands, updateBar waits rather than toggle again.
   property var expectHidden: null
-  Timer { id: expectTimeout; interval: 3000; onTriggered: { root.expectHidden = null; root.updateBar() } }
+  Timer {
+    id: expectTimeout
+    interval: 3000
+    onTriggered: {
+      root.noteError("bar toggle (" + (root.expectHidden ? "hide" : "show") + ") did not take effect within 3 s")
+      root.expectHidden = null
+      root.updateBar()
+    }
+  }
 
   function setBar(hide) {
     hidByUs = hide
@@ -336,7 +358,7 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        try { root.workspaceBusy = JSON.parse(text).windows > 0 } catch (e) {}
+        try { root.workspaceBusy = JSON.parse(text).windows > 0 } catch (e) { root.noteError("could not read hyprctl activeworkspace: " + e) }
         root.updateBar()
       }
     }
@@ -403,7 +425,7 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var p
-        try { p = JSON.parse(text) } catch (e) { return }
+        try { p = JSON.parse(text) } catch (e) { root.noteError("could not read hyprctl cursorpos: " + e); return }
         if (root.beyondBar(p.x, p.y) > 6 && !root.popupOpen()) root.awayPolls++
         else root.awayPolls = 0
         if (root.awayPolls >= 2) { root.awayPolls = 0; root.revealed = false }
@@ -467,7 +489,8 @@ Item {
     exec 9>"$state/lock"
     # Changes hold the lock for well under a second; wait up to a minute,
     # and never restore without it.
-    flock -w 60 9 || exit 0
+    flock -w 60 9 || { echo lock-timeout > "$state/cleanup-result"; exit 0; }
+    result=ok
     gaps() { hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty"; }
     valid() { [[ $1 =~ ^[0-9]+( [0-9]+){3}$ ]]; }
     # Whether gaps $1 are base $2 moved by a shift: each side off by at most
@@ -492,6 +515,8 @@ Item {
       if [[ $done == 1 ]]; then
         printf "%s\n%s\n" "$base" "$base" > "$state/gaps"
         echo "0 0" > "$state/shift"
+      else
+        result=gaps-not-restored
       fi
     else
       echo "0 0" > "$state/shift"
@@ -503,7 +528,9 @@ Item {
         sleep 0.3
         if ! [[ -e $HOME/.local/state/omarchy/toggles/bar-off ]]; then rm -f "$state/bar-hidden"; break; fi
       done
-    fi'
+      [[ -e $state/bar-hidden ]] && result="$result bar-not-shown"
+    fi
+    echo "${result# }" > "$state/cleanup-result"'
 
   // ---- IPC: omarchy-shell oled-care <method> -------------------------------
   // Answers as oled-care, and as tunabayramoglu.oled-care in case another
@@ -522,6 +549,21 @@ Item {
       function status(): string {
         return JSON.stringify({ shift: root.shiftOn, autoHide: root.autoHideOn, interval: root.interval,
           offset: [root.dx, root.dy], windowShift: root.windowShiftAvailable, problem: root.shiftProblem, barHidden: root.barHidden })
+      }
+      // Everything an issue report needs from inside the plugin, as JSON.
+      function diagnose(): string {
+        return JSON.stringify({
+          plugin: root.manifest && root.manifest.id ? root.manifest.id : "tunabayramoglu.oled-care",
+          version: root.manifest && root.manifest.version ? root.manifest.version : "",
+          loaded: root.loaded, shift: root.shiftOn, autoHide: root.autoHideOn, interval: root.interval,
+          step: root.step, direction: root.direction, offset: [root.dx, root.dy],
+          baseGaps: root.baseGaps, appliedGaps: root.appliedGaps, problem: root.shiftProblem,
+          bar: { edge: root.barEdge, size: root.barSize, hidden: root.barHidden, hidByUs: root.hidByUs,
+            pendingToggle: root.expectHidden, revealed: root.revealed, workspaceBusy: root.workspaceBusy,
+            buttonsOnBar: root.widgetBars.length, popupOpen: root.popupOpen() },
+          screens: Quickshell.screens.map(function(s) { return s.name + " " + s.width + "x" + s.height + "+" + s.x + "+" + s.y }),
+          errors: root.errors
+        }, null, 2)
       }
       function toggleShift(): string { root.setShift(!root.shiftOn); return root.shiftOn ? "on" : "off" }
       function toggleAutoHide(): string { root.setAutoHide(!root.autoHideOn); return root.autoHideOn ? "on" : "off" }
