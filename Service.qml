@@ -194,7 +194,13 @@ Item {
   readonly property string shiftScript: '
     cur=$(hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty")
     [[ $cur =~ ^[0-9]+( [0-9]+){3}$ ]] || { echo "$base"; echo; echo 0 0; echo failed; exit 0; }
-    if [[ -z $base || $cur != "$applied" ]]; then base=$cur; fi
+    # Adopt gaps someone else set as the new base, but not gaps that are the
+    # base moved by a shift (a step or cleanup that did not finish).
+    shifted() {
+      local t r b l T R B L; read -r t r b l <<<"$1"; read -r T R B L <<<"$2"
+      (( t + b == T + B && l + r == L + R && (t - T) * (t - T) <= 1 && (l - L) * (l - L) <= 1 ))
+    }
+    if [[ -z $base ]] || { [[ $cur != "$applied" ]] && ! shifted "$cur" "$base"; }; then base=$cur; fi
     read -r t r b l <<<"$base"
     new="" result=noGaps
     if (( t >= 1 && r >= 1 && b >= 1 && l >= 1 )); then
@@ -451,12 +457,17 @@ Item {
     var ours = hidByUs || expectHidden !== null
     Quickshell.execDetached(["bash", "-c", cleanupScript, "oled-care", stateDir, token, baseGaps, ours ? "1" : "0"])
   }
+  // Restoration state (the gaps file, the bar-hidden marker) is cleared only
+  // once the restore is confirmed; if the lock can't be had or a restore
+  // doesn't take, it stays for the next start to recover from.
   readonly property string cleanupScript: '
     state=$1 token=$2 qbase=$3 ours=$4
     mkdir -p "$state" || exit 0
     : > "$state/stopped-$token"
     exec 9>"$state/lock"
-    flock -w 15 9
+    # Changes hold the lock for well under a second; wait up to a minute,
+    # and never restore without it.
+    flock -w 60 9 || exit 0
     gaps() { hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty"; }
     valid() { [[ $1 =~ ^[0-9]+( [0-9]+){3}$ ]]; }
     # Whether gaps $1 are base $2 moved by a shift: each side off by at most
@@ -469,23 +480,28 @@ Item {
     valid "$base" || base=$qbase
     if valid "$base"; then
       read -r t r b l <<<"$base"
+      done=0
       for try in 1 2 3; do
         cur=$(gaps)
-        [[ $cur == "$base" ]] && break
+        if [[ $cur == "$base" ]]; then done=1; break; fi
         # Leave gaps someone else set; undo only what a shift did.
-        [[ $cur == "$applied" ]] || { valid "$cur" && shifted "$cur" "$base"; } || break
+        if ! [[ $cur == "$applied" ]] && ! { valid "$cur" && shifted "$cur" "$base"; }; then done=1; break; fi
         hyprctl eval "hl.config({ general = { gaps_out = { top = $t, right = $r, bottom = $b, left = $l } } })" >/dev/null 2>&1
         sleep 0.2
       done
-      printf "%s\n%s\n" "$base" "$base" > "$state/gaps"
+      if [[ $done == 1 ]]; then
+        printf "%s\n%s\n" "$base" "$base" > "$state/gaps"
+        echo "0 0" > "$state/shift"
+      fi
+    else
+      echo "0 0" > "$state/shift"
     fi
-    echo "0 0" > "$state/shift"
     if [[ $ours == 1 || -e $state/bar-hidden ]]; then
-      rm -f "$state/bar-hidden"
+      : > "$state/bar-hidden"
       for try in 1 2 3; do
         omarchy-toggle-bar off 9>&- >/dev/null 2>&1
         sleep 0.3
-        [[ -e $HOME/.local/state/omarchy/toggles/bar-off ]] || break
+        if ! [[ -e $HOME/.local/state/omarchy/toggles/bar-off ]]; then rm -f "$state/bar-hidden"; break; fi
       done
     fi'
 
