@@ -3,6 +3,7 @@
   "tooltip.loading": "OLED Care is starting",
   "on": "on",
   "on.noGaps": "on (windows stay put: gaps are 0)",
+  "on.failed": "on (windows stay put: Hyprland refused the gap change)",
   "off": "off",
   "notify.shiftOn": "Pixel shift on",
   "notify.shiftOff": "Pixel shift off",

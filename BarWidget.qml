@@ -44,7 +44,7 @@ BarWidget {
     fixedWidth: Style.bar.iconSlot
     tooltipText: !root.service ? strings.t("tooltip.loading")
       : strings.t("tooltip")
-          .arg(root.shiftOn ? (root.service.windowShiftAvailable ? strings.t("on") : strings.t("on.noGaps")) : strings.t("off"))
+          .arg(root.shiftOn ? (root.service.windowShiftAvailable ? strings.t("on") : root.service.shiftProblem === "failed" ? strings.t("on.failed") : strings.t("on.noGaps")) : strings.t("off"))
           .arg(root.autoHideOn ? strings.t("on") : strings.t("off"))
     onPressed: function(mouseButton) {
       if (!root.service) return

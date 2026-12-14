@@ -40,10 +40,22 @@ Item {
   property int interval: 200          // seconds between steps (ASUS default)
   property string notifyIcon: "\u{F003B}"   // md-apps; the OledCareIcon glyph once its font is found
 
-  function setFlag(name, present) {
-    Quickshell.execDetached(["bash", "-c", present
-      ? 'mkdir -p "$1" && touch "$1/$2"' : 'rm -f "$1/$2"', "oled-care", stateDir, name])
+  // The flag files mirror shiftOn, autoHideOn and hidByUs. One writer at a
+  // time, always writing the latest values, so quick toggles can't land out
+  // of order.
+  property bool flagsDirty: false
+  function writeFlags() {
+    if (!loaded) return
+    if (flagProc.running) { flagsDirty = true; return }
+    flagsDirty = false
+    flagProc.command = ["bash", "-c",
+      'mkdir -p "$1" && cd "$1" || exit; ' +
+      'for f in shift-off:$2 autohide-off:$3 bar-hidden:$4; do ' +
+      '[[ ${f#*:} == 1 ]] && touch "${f%%:*}" || rm -f "${f%%:*}"; done',
+      "oled-care", stateDir, shiftOn ? "0" : "1", autoHideOn ? "0" : "1", hidByUs ? "1" : "0"]
+    flagProc.running = true
   }
+  Process { id: flagProc; onExited: if (root.flagsDirty) root.writeFlags() }
   function notify(text) {
     Quickshell.execDetached(["omarchy-notification-send", "-g", notifyIcon, text])
   }
@@ -51,14 +63,14 @@ Item {
   function setShift(on) {
     if (shiftOn === on) return
     shiftOn = on
-    setFlag("shift-off", !on)
+    writeFlags()
     notify(on ? strings.t("notify.shiftOn") : strings.t("notify.shiftOff"))
     stepNow()
   }
   function setAutoHide(on) {
     if (autoHideOn === on) return
     autoHideOn = on
-    setFlag("autohide-off", !on)
+    writeFlags()
     notify(on ? strings.t("notify.autoHideOn") : strings.t("notify.autoHideOff"))
     revealed = false
     refreshWorkspace()
@@ -121,7 +133,8 @@ Item {
   property int dy: 0
   property string baseGaps: ""      // "top right bottom left" when unshifted
   property string appliedGaps: ""   // what the last step set
-  property bool windowShiftAvailable: true   // false while any outer gap is 0
+  property bool windowShiftAvailable: true   // false while windows can't move
+  property string shiftProblem: ""           // "noGaps" (an outer gap is 0) or "failed" (Hyprland refused)
 
   function stepNow() {
     if (!loaded) return
@@ -161,19 +174,24 @@ Item {
 
   // Reads the gaps, adopts them as the new base if someone else changed them
   // (a config reload, the gaps toggle), sets base+offset when every outer gap
-  // is at least 1, and records the offset and gaps. Prints base, then applied
-  // (empty when windows couldn't move), then the offset that took effect.
+  // is at least 1, reads them back to check Hyprland took them, and records
+  // the offset and gaps. Prints base, then applied (empty when windows
+  // couldn't move), the offset that took effect, and ok, noGaps or failed.
   readonly property string shiftScript: '
     dx=$1 dy=$2 base=$3 applied=$4 state=$5 step=$6 dir=$7
     cur=$(hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty")
-    [[ $cur =~ ^[0-9]+( [0-9]+){3}$ ]] || { echo "$base"; echo; echo 0 0; exit 0; }
+    [[ $cur =~ ^[0-9]+( [0-9]+){3}$ ]] || { echo "$base"; echo; echo 0 0; echo failed; exit 0; }
     if [[ -z $base || $cur != "$applied" ]]; then base=$cur; fi
     read -r t r b l <<<"$base"
-    new=""
+    new="" result=noGaps
     if (( t >= 1 && r >= 1 && b >= 1 && l >= 1 )); then
-      new="$((t + dy)) $((r - dx)) $((b - dy)) $((l + dx))"
+      new="$((t + dy)) $((r - dx)) $((b - dy)) $((l + dx))" result=ok
       read -r nt nr nb nl <<<"$new"
-      [[ $new == "$cur" ]] || hyprctl eval "hl.config({ general = { gaps_out = { top = $nt, right = $nr, bottom = $nb, left = $nl } } })" >/dev/null
+      if [[ $new != "$cur" ]]; then
+        hyprctl eval "hl.config({ general = { gaps_out = { top = $nt, right = $nr, bottom = $nb, left = $nl } } })" >/dev/null 2>&1
+        now=$(hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty")
+        [[ $now == "$new" ]] || { new="" result=failed; }
+      fi
     fi
     s=$(hyprctl monitors -j 2>/dev/null | jq -r "[.[]|select(.focused)][0].scale // 1 | round")
     [[ $s =~ ^[0-9]+$ ]] || s=1
@@ -182,7 +200,7 @@ Item {
     printf "%s %s\n" $((dx * s)) $((dy * s)) > "$state/shift"
     printf "%s\n%s\n" "$base" "$new" > "$state/gaps"
     printf "%s %s\n" "$step" "$dir" > "$state/spiral"
-    echo "$base"; echo "$new"; echo "$dx $dy"'
+    echo "$base"; echo "$new"; echo "$dx $dy"; echo "$result"'
 
   Process {
     id: shiftProc
@@ -193,6 +211,7 @@ Item {
         root.baseGaps = l[0] || ""
         root.appliedGaps = l[1] || ""
         root.windowShiftAvailable = root.appliedGaps !== ""
+        root.shiftProblem = l[3] === "noGaps" || l[3] === "failed" ? l[3] : ""
         var o = (l[2] || "0 0").split(" ")
         root.dx = parseInt(o[0]) || 0
         root.dy = parseInt(o[1]) || 0
@@ -221,7 +240,7 @@ Item {
   // Whether the bar is hidden because this plugin hid it. Kept in a file too,
   // as Omarchy keeps the bar hidden across a shell restart.
   property bool hidByUs: false
-  onHidByUsChanged: if (loaded) setFlag("bar-hidden", hidByUs)
+  onHidByUsChanged: writeFlags()
 
   readonly property bool wantHidden: loaded && autoHideOn && workspaceBusy && !revealed
 
@@ -265,7 +284,7 @@ Item {
     if (wantHidden && !barHidden) setBar(true)
     else if (!wantHidden && barHidden && hidByUs) setBar(false)
   }
-  function refreshWorkspace() { if (!wsProbe.running) wsProbe.running = true; else wsDebounce.restart() }
+  function refreshWorkspace() { if (!autoHideOn) return; if (!wsProbe.running) wsProbe.running = true; else wsDebounce.restart() }
 
   readonly property var workspaceEvents: ["workspace", "workspacev2", "focusedmon", "focusedmonv2",
     "openwindow", "closewindow", "movewindow", "movewindowv2", "changefloatingmode", "fullscreen"]
@@ -274,7 +293,8 @@ Item {
     function onRawEvent(event) {
       // A config reload puts the configured gaps back: shift from them again.
       if (event.name === "configreloaded") { reloadDebounce.restart(); return }
-      if (root.workspaceEvents.indexOf(event.name) !== -1) {
+      // With auto-hide off nothing here needs the workspace: spawn nothing.
+      if (root.autoHideOn && root.workspaceEvents.indexOf(event.name) !== -1) {
         // A workspace change ends a hover reveal, as the bar was revealed for the old one.
         if (event.name.indexOf("workspace") === 0 || event.name.indexOf("focusedmon") === 0) root.revealed = false
         wsDebounce.restart()
@@ -299,11 +319,16 @@ Item {
   property int awayPolls: 0
 
   // A plugin's service can't see the bar's popups, but a bar widget's bar
-  // object tells whether any popup or panel is open from that bar. The bar
-  // button hands its bar objects in here (one per monitor's bar).
+  // object tells whether any popup or panel is open on the bar. The bar
+  // button hands its bar object in here.
   property var widgetBars: []
-  function addWidgetBar(b) { if (b && widgetBars.indexOf(b) === -1) widgetBars = widgetBars.concat([b]) }
-  function removeWidgetBar(b) { widgetBars = widgetBars.filter(function(x) { return x !== b }) }
+  // Every monitor's button shares one bar object, so it is listed once per
+  // button and a button going away takes only its own entry.
+  function addWidgetBar(b) { if (b) widgetBars = widgetBars.concat([b]) }
+  function removeWidgetBar(b) {
+    var i = widgetBars.indexOf(b)
+    if (i !== -1) { var l = widgetBars.slice(); l.splice(i, 1); widgetBars = l }
+  }
   function popupOpen() {
     for (var i = 0; i < widgetBars.length; i++) if (widgetBars[i] && widgetBars[i].activePopout) return true
     return false
@@ -326,17 +351,20 @@ Item {
     return true
   }
 
-  // Distance in logical pixels from the pointer to the bar's edge of the
-  // screen it is on.
-  function edgeDistance(x, y) {
+  // How far, in logical pixels, the pointer is beyond the bar on the screen
+  // it is on (0 or less: on the bar). Uses that screen's own bar thickness,
+  // which a notch can make larger than the configured size.
+  function beyondBar(x, y) {
     var screens = Quickshell.screens
     for (var i = 0; i < screens.length; i++) {
       var s = screens[i]
       if (x < s.x || x >= s.x + s.width || y < s.y || y >= s.y + s.height) continue
-      if (barEdge === "bottom") return s.y + s.height - 1 - y
-      if (barEdge === "left") return x - s.x
-      if (barEdge === "right") return s.x + s.width - 1 - x
-      return y - s.y
+      var size = bar && typeof bar.barSizeFor === "function" ? bar.barSizeFor(s.name) : barSize
+      var d = barEdge === "bottom" ? s.y + s.height - 1 - y
+        : barEdge === "left" ? x - s.x
+        : barEdge === "right" ? s.x + s.width - 1 - x
+        : y - s.y
+      return d - size
     }
     return 0
   }
@@ -349,7 +377,7 @@ Item {
       onStreamFinished: {
         var p
         try { p = JSON.parse(text) } catch (e) { return }
-        if (root.edgeDistance(p.x, p.y) > root.barSize + 6 && !root.popupOpen()) root.awayPolls++
+        if (root.beyondBar(p.x, p.y) > 6 && !root.popupOpen()) root.awayPolls++
         else root.awayPolls = 0
         if (root.awayPolls >= 2) { root.awayPolls = 0; root.revealed = false }
       }
@@ -432,7 +460,7 @@ Item {
 
       function status(): string {
         return JSON.stringify({ shift: root.shiftOn, autoHide: root.autoHideOn, interval: root.interval,
-          offset: [root.dx, root.dy], windowShift: root.windowShiftAvailable, barHidden: root.barHidden })
+          offset: [root.dx, root.dy], windowShift: root.windowShiftAvailable, problem: root.shiftProblem, barHidden: root.barHidden })
       }
       function toggleShift(): string { root.setShift(!root.shiftOn); return root.shiftOn ? "on" : "off" }
       function toggleAutoHide(): string { root.setAutoHide(!root.autoHideOn); return root.autoHideOn ? "on" : "off" }

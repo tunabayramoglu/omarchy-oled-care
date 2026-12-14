@@ -7,7 +7,11 @@ Each square is a COLRv1 layer painted in the text's own colour (palette index
 0xFFFF) at that square's alpha, so the icon follows any theme. Where colour
 fonts aren't drawn, the plain grid outline shows instead.
 
-usage: python3 tools/make-icon-font.py [OUT.ttf]   (needs fontTools)"""
+usage: python3 tools/make-icon-font.py [OUT.ttf]   (needs fontTools)
+
+The committed font was built with fontTools 4.69.1; other versions may lay
+the tables out differently, so the bytes can differ while the glyph is the
+same."""
 import os
 import sys
 from fontTools.fontBuilder import FontBuilder
