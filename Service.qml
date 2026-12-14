@@ -491,7 +491,7 @@ Item {
     # and never restore without it.
     flock -w 60 9 || { echo lock-timeout > "$state/cleanup-result"; exit 0; }
     result=ok
-    gaps() { hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty"; }
+    gaps() { hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty" 2>/dev/null; }
     valid() { [[ $1 =~ ^[0-9]+( [0-9]+){3}$ ]]; }
     # Whether gaps $1 are base $2 moved by a shift: each side off by at most
     # one, top+bottom and left+right unchanged.
@@ -504,11 +504,16 @@ Item {
     if valid "$base"; then
       read -r t r b l <<<"$base"
       done=0
-      for try in 1 2 3; do
+      # Up to three restores, each read back; the fourth pass only reads.
+      for try in 1 2 3 4; do
         cur=$(gaps)
+        # No readable answer from Hyprland proves nothing: try again, and keep
+        # the record if it never answers.
+        if ! valid "$cur"; then sleep 0.3; continue; fi
         if [[ $cur == "$base" ]]; then done=1; break; fi
         # Leave gaps someone else set; undo only what a shift did.
-        if ! [[ $cur == "$applied" ]] && ! { valid "$cur" && shifted "$cur" "$base"; }; then done=1; break; fi
+        if [[ $cur != "$applied" ]] && ! shifted "$cur" "$base"; then done=1; break; fi
+        (( try < 4 )) || break
         hyprctl eval "hl.config({ general = { gaps_out = { top = $t, right = $r, bottom = $b, left = $l } } })" >/dev/null 2>&1
         sleep 0.2
       done
