@@ -22,7 +22,7 @@ omarchy restart shell
 
 The restart loads the plugin's background service. `plugin add` asks which bar section the button goes in (with `--yes`, the right section); move it later with `omarchy bar put tunabayramoglu.oled-care --section <section>`. Keep the button on the bar: the hover reveal learns from it whether a popup is open.
 
-It uses `hyprctl`, `jq` and `fc-list` (fontconfig), all present on a standard Omarchy install.
+It uses `hyprctl`, `jq`, `flock` (util-linux) and `fc-list` (fontconfig), all present on a standard Omarchy install.
 
 Pixel shift needs Hyprland's outer gaps to be at least 1 (Omarchy's default is 10). With gaps turned off windows stay put, and the button's tooltip says so.
 

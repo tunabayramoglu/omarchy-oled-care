@@ -31,6 +31,18 @@ Item {
   property var shell: null
   property var manifest: null
 
+  // Every change to the screen (gaps, bar) runs under one lock file in the
+  // state folder, so changes never overlap, and the cleanup when the plugin
+  // stops waits for any change still running. The cleanup also marks this
+  // instance stopped, so a change of this instance still waiting for the
+  // lock gives up instead of landing after the cleanup.
+  readonly property string token: Date.now().toString(36) + Math.random().toString(36).slice(2, 10)
+  readonly property string lockPreamble: '
+    mkdir -p "$state" || exit 0
+    exec 9>"$state/lock"
+    flock -w 15 9 || exit 0
+    [[ -e $state/stopped-$token ]] && exit 0
+'
   readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")) + "/oled-care"
 
   // ---- Switches -------------------------------------------------------------
@@ -93,7 +105,7 @@ Item {
     // saved applied gaps, whether the OledCareIcon font is installed (1/0),
     // whether this plugin had hidden the bar (1/0), spiral "step direction".
     command: ["bash", "-c",
-      'd=$1; [[ -f $d/shift-off ]] && echo 0 || echo 1; [[ -f $d/autohide-off ]] && echo 0 || echo 1; ' +
+      'd=$1; find "$d" -maxdepth 1 -name "stopped-*" -mmin +5 -delete 2>/dev/null; [[ -f $d/shift-off ]] && echo 0 || echo 1; [[ -f $d/autohide-off ]] && echo 0 || echo 1; ' +
       'cat "$d/interval" 2>/dev/null || echo; sed -n 1p "$d/gaps" 2>/dev/null || echo; sed -n 2p "$d/gaps" 2>/dev/null || echo; ' +
       'fc-list ":charset=10e0d0" family 2>/dev/null | grep -q OledCareIcon && echo 1 || echo 0; ' +
       '[[ -f $d/bar-hidden ]] && echo 1 || echo 0; cat "$d/spiral" 2>/dev/null || echo',
@@ -158,8 +170,8 @@ Item {
     shiftBusy = true
     shiftOutputDone = false
     shiftExitDone = false
-    shiftProc.command = ["bash", "-c", shiftScript, "oled-care",
-      String(x), String(y), baseGaps, appliedGaps, stateDir, String(step), String(direction)]
+    shiftProc.command = ["bash", "-c", 'dx=$1 dy=$2 base=$3 applied=$4 state=$5 step=$6 dir=$7 token=$8\n' + lockPreamble + shiftScript, "oled-care",
+      String(x), String(y), baseGaps, appliedGaps, stateDir, String(step), String(direction), token]
     shiftProc.running = true
   }
   function shiftPartDone() {
@@ -177,8 +189,9 @@ Item {
   // is at least 1, reads them back to check Hyprland took them, and records
   // the offset and gaps. Prints base, then applied (empty when windows
   // couldn't move), the offset that took effect, and ok, noGaps or failed.
+  // The gaps file is written before the change, so a step cut off halfway
+  // still leaves a record the cleanup can restore from.
   readonly property string shiftScript: '
-    dx=$1 dy=$2 base=$3 applied=$4 state=$5 step=$6 dir=$7
     cur=$(hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty")
     [[ $cur =~ ^[0-9]+( [0-9]+){3}$ ]] || { echo "$base"; echo; echo 0 0; echo failed; exit 0; }
     if [[ -z $base || $cur != "$applied" ]]; then base=$cur; fi
@@ -188,6 +201,7 @@ Item {
       new="$((t + dy)) $((r - dx)) $((b - dy)) $((l + dx))" result=ok
       read -r nt nr nb nl <<<"$new"
       if [[ $new != "$cur" ]]; then
+        printf "%s\n%s\n" "$base" "$new" > "$state/gaps"
         hyprctl eval "hl.config({ general = { gaps_out = { top = $nt, right = $nr, bottom = $nb, left = $nl } } })" >/dev/null 2>&1
         now=$(hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty")
         [[ $now == "$new" ]] || { new="" result=failed; }
@@ -207,6 +221,9 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        // Nothing printed: the step gave up (lock timeout, instance stopping)
+        // and changed nothing, so keep what we know.
+        if (text.trim() === "") { root.shiftOutputDone = true; root.shiftPartDone(); return }
         var l = text.split("\n")
         root.baseGaps = l[0] || ""
         root.appliedGaps = l[1] || ""
@@ -254,11 +271,15 @@ Item {
     hidByUs = hide
     expectHidden = hide
     expectTimeout.restart()
-    Quickshell.execDetached(["omarchy-toggle-bar", hide ? "on" : "off"])
+    Quickshell.execDetached(["bash", "-c", 'state=$1 token=$2\n' + lockPreamble + 'omarchy-toggle-bar "$3" 9>&-',
+      "oled-care", stateDir, token, hide ? "on" : "off"])
   }
 
   onWantHiddenChanged: updateBar()
   onBarHiddenChanged: {
+    // The shell disconnects the bar while unloading the plugin: that is not
+    // the user showing the bar.
+    if (!bar) return
     if (expectHidden !== null && barHidden === expectHidden) {
       // Our own toggle landed: catch up with anything that changed meanwhile.
       expectHidden = null
@@ -421,28 +442,52 @@ Item {
   }
 
   // ---- Stop: undo everything ----------------------------------------------
+  // One detached cleanup under the same lock as every change: it starts once
+  // a change still running has finished, and this instance's changes still
+  // waiting for the lock are dropped. It checks its own work and retries.
   Component.onDestruction: {
-    if (baseGaps !== "" && appliedGaps !== "")
-      Quickshell.execDetached(["bash", "-c", restoreScript, "oled-care", baseGaps, appliedGaps, stateDir, shiftBusy ? "1" : "0"])
-    if (hidByUs) Quickshell.execDetached(["bash", "-c", 'rm -f "$1/bar-hidden"; omarchy-toggle-bar off', "oled-care", stateDir])
+    // The bar is ours to show if this plugin hid it, or a toggle of ours
+    // hadn't landed yet.
+    var ours = hidByUs || expectHidden !== null
+    Quickshell.execDetached(["bash", "-c", cleanupScript, "oled-care", stateDir, token, baseGaps, ours ? "1" : "0"])
   }
-  // When a step was still running, waits for it and takes the gaps it set
-  // from the gaps file, so its late change doesn't outlive the restore.
-  readonly property string restoreScript: '
-    base=$1 applied=$2 state=$3 busy=$4
-    if [[ $busy == 1 ]]; then
-      sleep 1
-      { read -r fbase; read -r fapplied; } < "$state/gaps" 2>/dev/null
-      [[ $fbase =~ ^[0-9]+( [0-9]+){3}$ ]] && base=$fbase
-      [[ $fapplied =~ ^[0-9]+( [0-9]+){3}$ ]] && applied=$fapplied
-    fi
-    cur=$(hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty")
-    if [[ $cur == "$applied" ]]; then
+  readonly property string cleanupScript: '
+    state=$1 token=$2 qbase=$3 ours=$4
+    mkdir -p "$state" || exit 0
+    : > "$state/stopped-$token"
+    exec 9>"$state/lock"
+    flock -w 15 9
+    gaps() { hyprctl getoption general:gaps_out -j 2>/dev/null | jq -r ".css // empty"; }
+    valid() { [[ $1 =~ ^[0-9]+( [0-9]+){3}$ ]]; }
+    # Whether gaps $1 are base $2 moved by a shift: each side off by at most
+    # one, top+bottom and left+right unchanged.
+    shifted() {
+      local t r b l T R B L; read -r t r b l <<<"$1"; read -r T R B L <<<"$2"
+      (( t + b == T + B && l + r == L + R && (t - T) * (t - T) <= 1 && (l - L) * (l - L) <= 1 ))
+    }
+    { read -r base; read -r applied; } < "$state/gaps" 2>/dev/null
+    valid "$base" || base=$qbase
+    if valid "$base"; then
       read -r t r b l <<<"$base"
-      hyprctl eval "hl.config({ general = { gaps_out = { top = $t, right = $r, bottom = $b, left = $l } } })" >/dev/null
+      for try in 1 2 3; do
+        cur=$(gaps)
+        [[ $cur == "$base" ]] && break
+        # Leave gaps someone else set; undo only what a shift did.
+        [[ $cur == "$applied" ]] || { valid "$cur" && shifted "$cur" "$base"; } || break
+        hyprctl eval "hl.config({ general = { gaps_out = { top = $t, right = $r, bottom = $b, left = $l } } })" >/dev/null 2>&1
+        sleep 0.2
+      done
+      printf "%s\n%s\n" "$base" "$base" > "$state/gaps"
     fi
     echo "0 0" > "$state/shift"
-    printf "%s\n%s\n" "$base" "$base" > "$state/gaps"'
+    if [[ $ours == 1 || -e $state/bar-hidden ]]; then
+      rm -f "$state/bar-hidden"
+      for try in 1 2 3; do
+        omarchy-toggle-bar off 9>&- >/dev/null 2>&1
+        sleep 0.3
+        [[ -e $HOME/.local/state/omarchy/toggles/bar-off ]] || break
+      done
+    fi'
 
   // ---- IPC: omarchy-shell oled-care <method> -------------------------------
   // Answers as oled-care, and as tunabayramoglu.oled-care in case another
