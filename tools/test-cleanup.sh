@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests the shell scripts inside Service.qml (the pixel-shift step and the
-# cleanup that runs when the plugin stops) against stand-in hyprctl and
+# Tests the shell scripts inside Service.qml (the pixel-shift step, the window
+# check for auto-hide and the cleanup that runs when the plugin stops) against stand-in hyprctl and
 # omarchy-toggle-bar commands, in a temporary folder. Nothing on the real
 # desktop is read or changed.
 #
@@ -22,6 +22,7 @@ def prop(name):
     return re.sub(r"\\(.)", lambda e: {"n": "\n", "\\": "\\", "'": "'"}.get(e.group(1), e.group(1)), m.group(1))
 open(f"{t}/step.sh", "w").write(prop("lockPreamble") + prop("helpers") + prop("shiftScript"))
 open(f"{t}/cleanup.sh", "w").write(prop("helpers") + prop("cleanupScript"))
+open(f"{t}/busy.sh", "w").write(prop("busyScript"))
 EOF
 
 # hyprctl stand-in. ctl/gaps holds the gaps; ctl/read sets what a readback
@@ -32,6 +33,7 @@ c=$(dirname "$0")/../ctl
 mode=$(cat "$c/read" 2>/dev/null || echo ok)
 [[ $mode == after-eval-garbage && -e $c/evaled ]] && mode=garbage
 case "$1" in
+  -j) cat "$c/batch" 2>/dev/null;;
   getoption)
     case $mode in garbage) echo "error: no socket";; empty) ;; *) echo "{\"css\":\"$(cat "$c/gaps")\"}";; esac;;
   monitors) echo '[{"focused":true,"scale":2}]';;
@@ -126,6 +128,20 @@ reset "5 5 5 5" "10 10 10 10\n11 9 9 11\n" "2 -2" 0
 check "gaps the user changed become the base" "5 5 5 5|6 4 4 6|1 1|ok" "$(step 1 1 "10 10 10 10" "11 9 9 11" "$S" 2 1 tok | paste -sd'|')"
 reset "10 10 10 10" "10 10 10 10\n10 10 10 10\n" "0 0" 0; : > "$S/stopped-tok"
 check "a stopped instance's step does nothing" "|screen=10 10 10 10" "$(step 1 1 "10 10 10 10" "10 10 10 10" "$S" 2 1 tok | paste -sd'|')|screen=$(cat "$T/ctl/gaps")"
+
+echo "Windows on screen (auto-hide):"
+busy() {   # windows on workspace 2, open special workspace name, windows on it
+  printf '[{"focused":true,"activeWorkspace":{"name":"2"},"specialWorkspace":{"name":"%s"}}]\n' "$2" > "$T/ctl/batch"
+  printf '[{"name":"2","windows":%s},{"name":"special:scratchpad","windows":%s},{"name":"3","windows":4}]\n' "$1" "$3" >> "$T/ctl/batch"
+  PATH="$T/bin:$PATH" bash "$T/busy.sh"
+}
+reset "10 10 10 10" - "0 0" 0
+check "empty workspace" false "$(busy 0 "" 0)"
+check "windows on the workspace" true "$(busy 1 "" 0)"
+check "scratchpad with a window over an empty workspace" true "$(busy 0 special:scratchpad 1)"
+check "scratchpad closed again" false "$(busy 0 "" 1)"
+: > "$T/ctl/batch"
+check "no answer from Hyprland: nothing printed" "" "$(busy() { :; }; PATH="$T/bin:$PATH" bash "$T/busy.sh" 2>/dev/null)"
 
 echo
 if (( fails )); then echo "$fails failed"; exit 1; fi

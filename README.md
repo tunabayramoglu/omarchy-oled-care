@@ -1,13 +1,19 @@
 # OLED Care for Omarchy
 
-Burn-in protection for OLED laptops running [Omarchy](https://omarchy.org): a pixel shift that slowly moves your windows, and a bar that gets out of the way. One shell plugin, with a bar button to switch both.
+Less burn-in risk for OLED screens, laptop or monitor, on [Omarchy](https://omarchy.org): a pixel shift that slowly moves your windows, and a bar that gets out of the way. One shell plugin, with a bar button to switch both.
 
 ![The OLED Care button on the bar](screenshots/bar.png)
+
+## What you'll see
+
+- The bar disappears while you have windows open. Move the pointer to that edge of the screen and it comes back.
+- Every few minutes your windows move by a hair. You will rarely notice.
+- **Fullscreen and floating windows don't move**, so a game or video left fullscreen is not protected by the shift.
 
 ## What it does
 
 - **Pixel shift.** Every 200 seconds every tiled window moves by one logical pixel (two physical pixels at scale 2), stepping around a 3×3 spiral and back: the pattern ASUS's OLED shifter (MyASUS) uses on Windows. Windows move by shifting Hyprland's outer gaps, so nothing is resized, nothing is painted black, and clicks land where you see them.
-- **Bar auto-hide.** The bar hides while the current workspace has windows and comes back on an empty one, so its icons don't sit on the same pixels all day. Tiled windows grow into the bar's space while it is hidden, as with `omarchy toggle bar`.
+- **Bar auto-hide.** The bar hides while the current workspace (or an open scratchpad) has windows and comes back on an empty one, so its icons don't sit on the same pixels all day. Tiled windows grow into the bar's space while it is hidden, as with `omarchy toggle bar`.
 - **Hover reveal.** Touch the screen edge the bar lives on and the bar comes back; it hides again half a second after the pointer leaves it, but not while one of the bar's popups or panels is open.
 - **Bar button.** A 3×3 grid that fades along the shift's spiral. Click: pixel shift on/off. Right-click: auto-hide on/off. The grid dims while pixel shift is off, and the tooltip says when windows can't move. Each switch shows a notification.
 

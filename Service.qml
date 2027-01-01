@@ -16,7 +16,7 @@ import qs.Commons
 // $XDG_STATE_HOME/oled-care/shift ("dx dy") for wallpaper plugins to follow.
 //
 // Bar auto-hide hides the Omarchy bar while the focused workspace has windows,
-// and shows it on an empty one. Touching the screen edge the bar lives on
+// (an open scratchpad counts), and shows it on an empty one. Touching the screen edge the bar lives on
 // shows it until the pointer moves away.
 //
 // The two switches are files in $XDG_STATE_HOME/oled-care (shift-off,
@@ -396,7 +396,8 @@ Item {
   function refreshWorkspace() { if (!autoHideOn) return; if (!wsProbe.running) wsProbe.running = true; else wsDebounce.restart() }
 
   readonly property var workspaceEvents: ["workspace", "workspacev2", "focusedmon", "focusedmonv2",
-    "openwindow", "closewindow", "movewindow", "movewindowv2", "changefloatingmode", "fullscreen"]
+    "openwindow", "closewindow", "movewindow", "movewindowv2", "changefloatingmode", "fullscreen",
+    "activespecial", "activespecialv2"]
   Connections {
     target: Hyprland
     function onRawEvent(event) {
@@ -405,20 +406,29 @@ Item {
       // With auto-hide off nothing here needs the workspace: spawn nothing.
       if (root.autoHideOn && root.workspaceEvents.indexOf(event.name) !== -1) {
         // A workspace change ends a hover reveal, as the bar was revealed for the old one.
-        if (event.name.indexOf("workspace") === 0 || event.name.indexOf("focusedmon") === 0) root.revealed = false
+        if (/^(workspace|focusedmon|activespecial)/.test(event.name)) root.revealed = false
         wsDebounce.restart()
       }
     }
   }
   Timer { id: wsDebounce; interval: 60; onTriggered: root.refreshWorkspace() }
   Timer { id: reloadDebounce; interval: 300; onTriggered: root.stepNow() }
+  // Prints true when the focused monitor shows a window: on its workspace, or
+  // on a scratchpad (special workspace) open over it, which activeworkspace
+  // does not report.
+  readonly property string busyScript: '
+    hyprctl -j --batch "monitors;workspaces" | jq -s \'
+      .[1] as $ws | [.[0][] | select(.focused) | .activeWorkspace.name, .specialWorkspace.name] as $shown
+      | any($ws[]; .windows > 0 and (.name as $n | $shown | index($n) != null))\''
   Process {
     id: wsProbe
-    command: ["hyprctl", "activeworkspace", "-j"]
+    command: ["bash", "-c", root.busyScript]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        try { root.workspaceBusy = JSON.parse(text).windows > 0 } catch (e) { root.noteError("could not read hyprctl activeworkspace: " + e) }
+        var busy = text.trim()
+        if (busy === "true" || busy === "false") root.workspaceBusy = busy === "true"
+        else root.noteError("could not read the workspaces from hyprctl")
         root.updateBar()
       }
     }
