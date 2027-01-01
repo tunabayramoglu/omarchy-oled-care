@@ -4,7 +4,7 @@
   "name": "OLED Care",
   "version": "1.0.6",
   "author": "tunabayramoglu",
-  "description": "Pixel shift and bar auto-hide to protect OLED screens from burn-in",
+  "description": "Reduce OLED burn-in risk: pixel shift for tiled windows and an auto-hiding bar",
   "kinds": ["service", "bar-widget"],
   "entryPoints": { "service": "Service.qml", "barWidget": "BarWidget.qml" },
   "barWidget": { "displayName": "OLED Care", "description": "Pixel shift and bar auto-hide switches", "category": "System", "allowMultiple": false, "defaultSection": "right" }
